@@ -1,10 +1,18 @@
-import { WebSocket, WebSocketServer, type RawData } from "ws";
+import crypto from "node:crypto";
 import type { Server } from "node:http";
+import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { env, redactSecrets } from "../config/env.js";
+import { buildSystemInstruction } from "../config/voices.js";
+import {
+  createSessionWithTranscripts,
+  getVoiceSettings,
+  type TranscriptEntryInput,
+} from "../db/database.js";
 import {
   createGeminiLiveSession,
   type GeminiLiveSession,
 } from "../services/geminiLive.js";
+import { analyzeSessionById } from "../services/sessionAnalysis.js";
 
 type ClientControlMessage =
   | { type: "audio"; data: string; mimeType?: string }
@@ -108,10 +116,88 @@ export function attachLiveWebSocketServer(server: Server): WebSocketServer {
 
     console.log("[ws/live] Browser client connected");
 
+    // Snapshot saved voice settings for this session (never changes an active session mid-flight)
+    const voiceSettings = getVoiceSettings();
+    const systemInstruction = buildSystemInstruction(voiceSettings);
+    const localSessionId = crypto.randomUUID();
+    const connectedAtMs = Date.now();
+    let sessionReadyAtMs: number | null = null;
+
     let clientClosed = false;
     let sessionReady = false;
+    let persisted = false;
     let liveSession: GeminiLiveSession | null = null;
     const pendingInputs: QueuedClientInput[] = [];
+
+    // Transcript buffering for clean session persistence
+    const transcripts: TranscriptEntryInput[] = [];
+    let pendingUserBuffer = "";
+    let pendingAiBuffer = "";
+
+    const commitBufferedTurn = (speaker: "user" | "assistant") => {
+      const raw =
+        speaker === "user" ? pendingUserBuffer : pendingAiBuffer;
+      const content = raw.trim();
+      if (!content) {
+        if (speaker === "user") pendingUserBuffer = "";
+        else pendingAiBuffer = "";
+        return;
+      }
+
+      transcripts.push({
+        speaker,
+        content,
+        sequenceIndex: transcripts.length,
+        createdAt: new Date().toISOString(),
+      });
+
+      if (speaker === "user") pendingUserBuffer = "";
+      else pendingAiBuffer = "";
+    };
+
+    const persistSessionIfSubstantive = () => {
+      if (persisted) return;
+      persisted = true;
+
+      commitBufferedTurn("user");
+      commitBufferedTurn("assistant");
+
+      // Only save sessions where actual conversation took place
+      if (transcripts.length === 0) {
+        return;
+      }
+
+      const endedAtMs = Date.now();
+      const startMs = sessionReadyAtMs ?? connectedAtMs;
+      const durationSeconds = Math.max(
+        1,
+        Math.round((endedAtMs - startMs) / 1000)
+      );
+
+      try {
+        createSessionWithTranscripts({
+          id: localSessionId,
+          startedAt: new Date(startMs).toISOString(),
+          endedAt: new Date(endedAtMs).toISOString(),
+          durationSeconds,
+          topic: "Speaking Practice Session",
+          summary: "Analyzing your conversation...",
+          model: env.geminiLiveModel,
+          voiceName: voiceSettings.voiceName,
+          speakingStyle: voiceSettings.speakingStyle,
+          analysisStatus: "pending",
+          transcripts,
+        });
+
+        // Analyze asynchronously after conversation ends so live sessions are never interrupted
+        void analyzeSessionById(localSessionId);
+      } catch (err) {
+        console.error(
+          "[ws/live] Failed to persist session:",
+          err instanceof Error ? redactSecrets(err.message) : err
+        );
+      }
+    };
 
     const cleanup = () => {
       if (clientClosed) return;
@@ -119,11 +205,22 @@ export function attachLiveWebSocketServer(server: Server): WebSocketServer {
       pendingInputs.length = 0;
       liveSession?.close();
       liveSession = null;
+      persistSessionIfSubstantive();
     };
 
     const enqueueOrForward = (input: QueuedClientInput) => {
       if (clientClosed) return;
       if (liveSession && sessionReady) {
+        if (input.kind === "text" && input.text.trim()) {
+          commitBufferedTurn("user");
+          commitBufferedTurn("assistant");
+          transcripts.push({
+            speaker: "user",
+            content: input.text.trim(),
+            sequenceIndex: transcripts.length,
+            createdAt: new Date().toISOString(),
+          });
+        }
         forwardInputToGemini(liveSession, input);
         return;
       }
@@ -133,70 +230,105 @@ export function attachLiveWebSocketServer(server: Server): WebSocketServer {
       pendingInputs.push(input);
     };
 
-    createGeminiLiveSession({
-      onOpen: () => {
-        console.log(
-          `[ws/live] Connected to Gemini Live (${env.geminiLiveModel})`
-        );
-      },
-      onSetupComplete: (sessionId) => {
-        if (clientClosed) return;
-        sessionReady = true;
-        sendJson(ws, {
-          type: "session_ready",
-          model: env.geminiLiveModel,
-          sessionId,
-        });
-        while (pendingInputs.length > 0 && liveSession && !clientClosed) {
-          const next = pendingInputs.shift();
-          if (next) {
-            forwardInputToGemini(liveSession, next);
+    createGeminiLiveSession(
+      {
+        onOpen: () => {
+          console.log(
+            `[ws/live] Connected to Gemini Live (${env.geminiLiveModel}, voice=${voiceSettings.voiceName})`
+          );
+        },
+        onSetupComplete: (geminiSessionId) => {
+          if (clientClosed) return;
+          sessionReady = true;
+          sessionReadyAtMs = Date.now();
+          sendJson(ws, {
+            type: "session_ready",
+            model: env.geminiLiveModel,
+            voiceName: voiceSettings.voiceName,
+            sessionId: localSessionId,
+            geminiSessionId,
+          });
+          while (pendingInputs.length > 0 && liveSession && !clientClosed) {
+            const next = pendingInputs.shift();
+            if (next) {
+              if (next.kind === "text" && next.text.trim()) {
+                transcripts.push({
+                  speaker: "user",
+                  content: next.text.trim(),
+                  sequenceIndex: transcripts.length,
+                  createdAt: new Date().toISOString(),
+                });
+              }
+              forwardInputToGemini(liveSession, next);
+            }
           }
-        }
+        },
+        onAudio: (chunk) => {
+          sendJson(ws, {
+            type: "audio",
+            data: chunk.data,
+            mimeType: chunk.mimeType,
+          });
+        },
+        onText: (text) => {
+          sendJson(ws, { type: "text", text });
+        },
+        onInputTranscript: (text, finished) => {
+          if (pendingAiBuffer.trim()) {
+            commitBufferedTurn("assistant");
+          }
+          pendingUserBuffer += text;
+          if (finished) {
+            commitBufferedTurn("user");
+          }
+          sendJson(ws, { type: "input_transcript", text, finished });
+        },
+        onOutputTranscript: (text, finished) => {
+          if (pendingUserBuffer.trim()) {
+            commitBufferedTurn("user");
+          }
+          pendingAiBuffer += text;
+          if (finished) {
+            commitBufferedTurn("assistant");
+          }
+          sendJson(ws, { type: "output_transcript", text, finished });
+        },
+        onInterrupted: () => {
+          commitBufferedTurn("assistant");
+          sendJson(ws, { type: "interrupted" });
+        },
+        onGenerationComplete: () => {
+          sendJson(ws, { type: "generation_complete" });
+        },
+        onTurnComplete: () => {
+          commitBufferedTurn("user");
+          commitBufferedTurn("assistant");
+          sendJson(ws, { type: "turn_complete" });
+        },
+        onGoAway: (timeLeft) => {
+          sendJson(ws, { type: "go_away", timeLeft });
+        },
+        onError: (message) => {
+          console.error("[ws/live] Gemini Live error:", message);
+          sendJson(ws, { type: "error", message });
+        },
+        onClose: (code, reason) => {
+          console.log(
+            `[ws/live] Gemini Live session closed (code=${code ?? "unknown"})`
+          );
+          if (!clientClosed && ws.readyState === WebSocket.OPEN) {
+            sendJson(ws, { type: "session_closed", code, reason });
+            ws.close(1000, "Gemini session closed");
+          }
+          cleanup();
+        },
       },
-      onAudio: (chunk) => {
-        sendJson(ws, {
-          type: "audio",
-          data: chunk.data,
-          mimeType: chunk.mimeType,
-        });
-      },
-      onText: (text) => {
-        sendJson(ws, { type: "text", text });
-      },
-      onInputTranscript: (text, finished) => {
-        sendJson(ws, { type: "input_transcript", text, finished });
-      },
-      onOutputTranscript: (text, finished) => {
-        sendJson(ws, { type: "output_transcript", text, finished });
-      },
-      onInterrupted: () => {
-        sendJson(ws, { type: "interrupted" });
-      },
-      onGenerationComplete: () => {
-        sendJson(ws, { type: "generation_complete" });
-      },
-      onTurnComplete: () => {
-        sendJson(ws, { type: "turn_complete" });
-      },
-      onGoAway: (timeLeft) => {
-        sendJson(ws, { type: "go_away", timeLeft });
-      },
-      onError: (message) => {
-        console.error("[ws/live] Gemini Live error:", message);
-        sendJson(ws, { type: "error", message });
-      },
-      onClose: (code, reason) => {
-        console.log(
-          `[ws/live] Gemini Live session closed (code=${code ?? "unknown"})`
-        );
-        if (!clientClosed && ws.readyState === WebSocket.OPEN) {
-          sendJson(ws, { type: "session_closed", code, reason });
-          ws.close(1000, "Gemini session closed");
-        }
-        cleanup();
-      },
-    })
+      {
+        model: env.geminiLiveModel,
+        voiceName: voiceSettings.voiceName,
+        systemInstruction,
+      }
+    )
       .then((session) => {
         if (clientClosed) {
           session.close();

@@ -2,8 +2,14 @@ import { createServer } from "node:http";
 import cors from "cors";
 import express from "express";
 import { env } from "./config/env.js";
+import { getVoiceSettings, initDatabase } from "./db/database.js";
 import { healthRouter } from "./routes/health.js";
+import { sessionsRouter } from "./routes/sessions.js";
+import { settingsRouter } from "./routes/settings.js";
 import { attachLiveWebSocketServer } from "./websocket/liveHandler.js";
+
+initDatabase();
+const initialSettings = getVoiceSettings();
 
 const app = express();
 
@@ -14,6 +20,8 @@ app.use(
 );
 app.use(express.json());
 app.use(healthRouter);
+app.use(settingsRouter);
+app.use(sessionsRouter);
 
 const server = createServer(app);
 const wss = attachLiveWebSocketServer(server);
@@ -22,6 +30,7 @@ server.listen(env.port, () => {
   console.log(`Backend listening on http://localhost:${env.port}`);
   console.log(`WebSocket endpoint ready at ws://localhost:${env.port}/ws/live`);
   console.log(`Configured Gemini Live model: ${env.geminiLiveModel}`);
+  console.log(`Saved default AI voice: ${initialSettings.voiceName}`);
 });
 
 function shutdown(signal: string): void {

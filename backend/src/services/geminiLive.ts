@@ -6,6 +6,10 @@ import {
   type Session,
 } from "@google/genai";
 import { env, redactSecrets } from "../config/env.js";
+import {
+  buildSystemInstruction,
+  DEFAULT_VOICE_SETTINGS,
+} from "../config/voices.js";
 import { gemini } from "./gemini.js";
 
 export interface LiveAudioChunk {
@@ -30,19 +34,17 @@ export interface LiveSessionHandlers {
 
 export interface GeminiLiveSession {
   readonly model: string;
+  readonly voiceName: string;
   sendAudioChunk: (base64Pcm: string, mimeType?: string) => void;
   sendAudioStreamEnd: () => void;
   sendText: (text: string) => void;
   close: () => void;
 }
 
-const DEFAULT_SYSTEM_INSTRUCTION = [
-  "You are a warm, friendly, natural-sounding English speaking companion.",
-  "Speak in clear, natural conversational English with a neutral international accent.",
-  "Keep replies concise and engaging so the conversation flows naturally back and forth.",
-].join(" ");
-
-function buildLiveConfig(voiceName: string): LiveConnectConfig {
+function buildLiveConfig(
+  voiceName: string,
+  systemInstruction: string
+): LiveConnectConfig {
   return {
     responseModalities: [Modality.AUDIO],
     speechConfig: {
@@ -60,7 +62,7 @@ function buildLiveConfig(voiceName: string): LiveConnectConfig {
     },
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    systemInstruction: DEFAULT_SYSTEM_INSTRUCTION,
+    systemInstruction,
   };
 }
 
@@ -122,16 +124,22 @@ function handleServerMessage(
 
 export async function createGeminiLiveSession(
   handlers: LiveSessionHandlers,
-  options?: { model?: string; voiceName?: string }
+  options?: {
+    model?: string;
+    voiceName?: string;
+    systemInstruction?: string;
+  }
 ): Promise<GeminiLiveSession> {
   const model = options?.model ?? env.geminiLiveModel;
   const voiceName = options?.voiceName ?? env.geminiVoiceName;
+  const systemInstruction =
+    options?.systemInstruction ?? buildSystemInstruction(DEFAULT_VOICE_SETTINGS);
   let closed = false;
   let session: Session | null = null;
 
   session = await gemini.live.connect({
     model,
-    config: buildLiveConfig(voiceName),
+    config: buildLiveConfig(voiceName, systemInstruction),
     callbacks: {
       onopen: () => {
         handlers.onOpen?.();
@@ -157,6 +165,7 @@ export async function createGeminiLiveSession(
 
   return {
     model,
+    voiceName,
     sendAudioChunk: (base64Pcm: string, mimeType = "audio/pcm;rate=16000") => {
       if (closed || !session) return;
       session.sendRealtimeInput({
