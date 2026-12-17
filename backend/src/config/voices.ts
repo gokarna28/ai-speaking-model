@@ -27,6 +27,13 @@ export interface VoiceSettings {
   gentleCorrections: boolean;
 }
 
+export interface RecurringMistakeContext {
+  analyzedSessionCount: number;
+  activeFocusAreas: string[];
+  improvingAreas: string[];
+  latestGoal: string | null;
+}
+
 export const VOICE_OPTIONS: readonly VoiceOption[] = [
   {
     id: "Zubenelgenubi",
@@ -87,56 +94,110 @@ export function isValidSpeakingStyle(
   );
 }
 
-export function buildSystemInstruction(settings: VoiceSettings): string {
-  const lines: string[] = [
-    "You are a warm, friendly human-like English speaking companion—never a strict classroom teacher.",
-  ];
+export function buildSystemInstruction(
+  settings: VoiceSettings,
+  recurringContext?: RecurringMistakeContext | null
+): string {
+  const sections: string[] = [];
 
+  // 1. Core role & friendly companion personality
+  sections.push(
+    settings.gentleCorrections
+      ? "You are both a natural, friendly human conversation partner and a gentle, effective English-speaking coach—never a strict classroom teacher."
+      : "You are a warm, friendly human conversation partner—never a strict classroom teacher."
+  );
+
+  // 2. Speaking style & delivery preferences
+  const styleNotes: string[] = [];
   if (settings.speakingStyle === "casual_conversational") {
-    lines.push(
+    styleNotes.push(
       "Use a casual, conversational tone like a supportive friend catching up over coffee."
     );
   } else if (settings.speakingStyle === "friendly_warm") {
-    lines.push(
+    styleNotes.push(
       "Use an especially friendly, warm, and encouraging tone that puts the speaker at ease."
     );
   } else {
-    lines.push(
+    styleNotes.push(
       "Use an easy-going, relaxed, and patient conversational tone."
     );
   }
 
   if (settings.neutralInternationalEnglish) {
-    lines.push(
+    styleNotes.push(
       "Speak in clear, natural neutral international English."
     );
   }
 
   if (settings.naturalPauses && settings.variedIntonation) {
-    lines.push(
+    styleNotes.push(
       "Deliver your speech with natural pauses, conversational rhythm, and varied, lifelike intonation."
     );
   } else if (settings.naturalPauses) {
-    lines.push("Include natural conversational pauses.");
+    styleNotes.push("Include natural conversational pauses.");
   } else if (settings.variedIntonation) {
-    lines.push("Use varied, expressive, lifelike intonation.");
+    styleNotes.push("Use varied, expressive, lifelike intonation.");
   }
 
   if (settings.avoidRoboticFormal) {
-    lines.push(
-      "Avoid robotic, scripted, or overly formal phrasing; use natural everyday contractions and expressions."
+    styleNotes.push(
+      "Avoid robotic, scripted, or overly formal delivery; use natural everyday English and contractions."
     );
   }
 
-  if (settings.gentleCorrections) {
-    lines.push(
-      "Occasionally offer a brief, gentle English correction or a more natural phrasing when helpful, without interrupting or lecturing."
-    );
-  }
-
-  lines.push(
-    "Keep responses concise (usually 1–3 sentences) and end naturally so turn-taking feels effortless."
+  styleNotes.push(
+    "Show genuine curiosity, react naturally, ask relevant follow-up questions, and use light humour when appropriate.",
+    "Always wait until the user finishes speaking before responding, and keep conversations enjoyable without long lectures."
   );
 
-  return lines.join(" ");
+  sections.push(styleNotes.join(" "));
+
+  // 3. Gentle correction coaching vs pure conversation mode
+  if (settings.gentleCorrections) {
+    sections.push(
+      [
+        "English coaching rules:",
+        "- Listen carefully for meaningful grammar mistakes, incorrect tenses, sentence structure issues, and unnatural phrasing. Never silently ignore a clear, meaningful mistake, but do not invent mistakes when the user's English is already natural and correct.",
+        "- First, respond naturally and warmly to what the user actually said (react and ask a follow-up question).",
+        "- Then, when there is a meaningful mistake, add a brief, friendly tip: quote or reference what they said, give a more natural corrected version, and explain why in one simple sentence.",
+        "- Keep corrections concise so they support the conversation rather than dominating it. Occasionally share a useful everyday word or expression, and encourage the user to try corrected phrasing naturally without demanding they repeat it every time.",
+        '- Example style — User: "Yesterday I go to market and buyed some clothes." You: "Oh, nice! Did you find anything you really liked? Quick English tip: you could say, \'Yesterday, I went to the market and bought some clothes.\' We use \'went\' and \'bought\' because you\'re talking about the past."',
+      ].join(" ")
+    );
+
+    if (recurringContext && recurringContext.analyzedSessionCount > 0) {
+      const historyNotes: string[] = [];
+
+      if (recurringContext.activeFocusAreas.length > 0) {
+        historyNotes.push(
+          `From the user's last ${recurringContext.analyzedSessionCount} analyzed session(s), pay closer attention if these recurring patterns appear today: ${recurringContext.activeFocusAreas.join("; ")}.`
+        );
+      }
+
+      if (recurringContext.improvingAreas.length > 0) {
+        historyNotes.push(
+          `Earlier notes that did not recur in the most recent session (keep emphasis light unless they reappear): ${recurringContext.improvingAreas.join("; ")}.`
+        );
+      }
+
+      if (recurringContext.latestGoal) {
+        historyNotes.push(
+          `Previous session practice goal: ${recurringContext.latestGoal}`
+        );
+      }
+
+      if (historyNotes.length > 0) {
+        historyNotes.push(
+          "Only address these if they actually come up in today's conversation—never invent mistakes."
+        );
+        sections.push(historyNotes.join(" "));
+      }
+    }
+  } else {
+    sections.push(
+      "Corrections are currently disabled by the user: focus purely on friendly, natural conversation and do not correct their English grammar, vocabulary, or phrasing."
+    );
+  }
+
+  return sections.join("\n\n");
 }

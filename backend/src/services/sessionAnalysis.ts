@@ -176,6 +176,37 @@ function buildAnalysisPrompt(
 
 const activeAnalyses = new Set<string>();
 
+async function generateAnalysisWithFallback(
+  prompt: string
+): Promise<string> {
+  const candidates = Array.from(
+    new Set([env.geminiAnalysisModel, "gemini-3.5-flash-lite", "gemini-3.8-flash"])
+  );
+
+  let lastError: unknown = null;
+  for (const model of candidates) {
+    try {
+      const response = await gemini.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          temperature: 0.3,
+          responseMimeType: "application/json",
+          responseJsonSchema: ANALYSIS_RESPONSE_JSON_SCHEMA,
+        },
+      });
+      if (response.text) {
+        return response.text;
+      }
+      lastError = new Error(`Model ${model} returned an empty analysis response.`);
+    } catch (err) {
+      lastError = err;
+    }
+  }
+
+  throw lastError ?? new Error("All analysis models failed.");
+}
+
 export async function analyzeSessionById(sessionId: string): Promise<void> {
   if (activeAnalyses.has(sessionId)) {
     return;
@@ -200,20 +231,9 @@ export async function analyzeSessionById(sessionId: string): Promise<void> {
   markSessionAnalysisStatus(sessionId, "pending", null);
 
   try {
-    const response = await gemini.models.generateContent({
-      model: env.geminiAnalysisModel,
-      contents: buildAnalysisPrompt(session.transcripts, session.durationSeconds),
-      config: {
-        temperature: 0.3,
-        responseMimeType: "application/json",
-        responseJsonSchema: ANALYSIS_RESPONSE_JSON_SCHEMA,
-      },
-    });
-
-    const rawText = response.text;
-    if (!rawText) {
-      throw new Error("Gemini returned an empty analysis response.");
-    }
+    const rawText = await generateAnalysisWithFallback(
+      buildAnalysisPrompt(session.transcripts, session.durationSeconds)
+    );
 
     const parsed = JSON.parse(rawText) as RawAnalysisPayload;
 

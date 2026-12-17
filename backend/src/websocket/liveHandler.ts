@@ -5,6 +5,7 @@ import { env, redactSecrets } from "../config/env.js";
 import { buildSystemInstruction } from "../config/voices.js";
 import {
   createSessionWithTranscripts,
+  getRecentRecurringMistakeSummary,
   getVoiceSettings,
   type TranscriptEntryInput,
 } from "../db/database.js";
@@ -116,9 +117,15 @@ export function attachLiveWebSocketServer(server: Server): WebSocketServer {
 
     console.log("[ws/live] Browser client connected");
 
-    // Snapshot saved voice settings for this session (never changes an active session mid-flight)
+    // Snapshot saved voice settings and compact recurring-mistake focus for this session
     const voiceSettings = getVoiceSettings();
-    const systemInstruction = buildSystemInstruction(voiceSettings);
+    const recurringMistakeContext = voiceSettings.gentleCorrections
+      ? getRecentRecurringMistakeSummary()
+      : null;
+    const systemInstruction = buildSystemInstruction(
+      voiceSettings,
+      recurringMistakeContext
+    );
     const localSessionId = crypto.randomUUID();
     const connectedAtMs = Date.now();
     let sessionReadyAtMs: number | null = null;
