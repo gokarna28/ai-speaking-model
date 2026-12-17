@@ -1,0 +1,6 @@
+allowBuilds:
+  esbuild: set this to true or false
+  protobufjs: set this to true or false
+minimumReleaseAgeExclude:
+  - '@google/genai@3.11.1'
+  - ws@8.23.3
